@@ -80,6 +80,7 @@ class OIDCAuthenticationBackend(MozillaOIDCAuthenticationBackend):
         """
         super().__init__(*args, **kwargs)
         self._token_info = None
+        self._id_token_sid = None
 
         self.OIDC_OP_USER_ENDPOINT_FORMAT = OIDCUserEndpointFormat[
             self.get_settings(
@@ -120,12 +121,17 @@ class OIDCAuthenticationBackend(MozillaOIDCAuthenticationBackend):
 
     def authenticate(self, request, **kwargs):
         """Authenticate a user based on the OIDC code flow."""
+        self._id_token_sid = None
         user = super().authenticate(request, **kwargs)
 
         if user is not None:
             # Then the user successfully authenticated
             store_oidc_refresh_token(request.session, self._token_info.get("refresh_token"))
-            request.session["oidc_sid"] = self._token_info.get("sid")
+            # The `sid` is a claim of the ID token, which the token endpoint returns inside
+            # `id_token`, not next to it: the key of the token response is the fallback for
+            # a provider that sends it there. Without it, the back-channel logout cannot tell
+            # the session to end and ends all those of the user.
+            request.session["oidc_sid"] = self._id_token_sid or self._token_info.get("sid")
 
         return user
 
@@ -245,6 +251,8 @@ class OIDCAuthenticationBackend(MozillaOIDCAuthenticationBackend):
           Exception: Raised when user creation is not allowed and no existing user is found.
 
         """
+        # `payload` is the verified ID token: keep its `sid` for `authenticate`
+        self._id_token_sid = (payload or {}).get("sid")
         user_info = self.get_userinfo(access_token, id_token, payload)
         claims = self.get_claims_from_userinfo(user_info)
         issuer = (payload or {}).get("iss")

@@ -10,6 +10,7 @@ and this project adheres to
 
 ### Fixed
 
+- 🐛(oidc) store the `sid` of the ID token in the session, so that the back-channel logout ends the session it is for and not all those of the user
 - 🔒️(oidc) require joserfc>=1.7.6 to fix CVE-2026-119284
 
 ## [1.2.1] - 2026-11-28

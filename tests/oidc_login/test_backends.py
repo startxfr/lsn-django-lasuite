@@ -424,6 +424,109 @@ def test_authentication_session_tokens(django_assert_num_queries, monkeypatch, r
     assert get_oidc_refresh_token(request.session) == "test-refresh-token"
 
 
+def _authenticate_with_sid(monkeypatch, rf, settings, id_token_claims, token_response):
+    """Authenticate through the code flow, with the given ID token claims and token endpoint response."""
+    settings.OIDC_OP_TOKEN_ENDPOINT = "http://oidc.endpoint.test/token"
+    settings.OIDC_OP_USER_ENDPOINT = "http://oidc.endpoint.test/userinfo"
+    settings.OIDC_OP_JWKS_ENDPOINT = "http://oidc.endpoint.test/jwks"
+
+    klass = OIDCAuthenticationBackend()
+    request = rf.get("/some-url", {"state": "test-state", "code": "test-code"})
+    request.session = {}
+
+    monkeypatch.setattr(OIDCAuthenticationBackend, "verify_token", lambda *args, **kwargs: id_token_claims)
+
+    responses.add(responses.POST, re.compile(settings.OIDC_OP_TOKEN_ENDPOINT), json=token_response, status=200)
+    responses.add(
+        responses.GET,
+        re.compile(settings.OIDC_OP_USER_ENDPOINT),
+        json={"sub": "123", "email": "test@example.com"},
+        status=200,
+    )
+
+    user = klass.authenticate(request, code="test-code", nonce="test-nonce", code_verifier="test-code-verifier")
+    assert user is not None
+    return klass, request
+
+
+@responses.activate
+def test_authentication_session_sid_from_the_id_token(monkeypatch, rf, settings):
+    """The sid is a claim of the ID token: the token endpoint response has none next to the tokens."""
+    _, request = _authenticate_with_sid(
+        monkeypatch,
+        rf,
+        settings,
+        id_token_claims={"sub": "123", "email": "test@example.com", "sid": "sid-of-the-id-token"},
+        token_response={"access_token": "test-access-token", "id_token": "an.id.token"},
+    )
+
+    assert request.session["oidc_sid"] == "sid-of-the-id-token"
+
+
+@responses.activate
+def test_authentication_session_sid_prefers_the_id_token(monkeypatch, rf, settings):
+    """The verified ID token wins over a sid of the token endpoint response."""
+    _, request = _authenticate_with_sid(
+        monkeypatch,
+        rf,
+        settings,
+        id_token_claims={"sub": "123", "email": "test@example.com", "sid": "sid-of-the-id-token"},
+        token_response={"access_token": "test-access-token", "sid": "sid-of-the-response"},
+    )
+
+    assert request.session["oidc_sid"] == "sid-of-the-id-token"
+
+
+@responses.activate
+def test_authentication_session_sid_falls_back_to_the_token_response(monkeypatch, rf, settings):
+    """A provider that sends the sid next to the tokens, and not in the ID token, keeps working."""
+    _, request = _authenticate_with_sid(
+        monkeypatch,
+        rf,
+        settings,
+        id_token_claims={"sub": "123", "email": "test@example.com"},
+        token_response={"access_token": "test-access-token", "sid": "sid-of-the-response"},
+    )
+
+    assert request.session["oidc_sid"] == "sid-of-the-response"
+
+
+@responses.activate
+def test_authentication_session_without_sid(monkeypatch, rf, settings):
+    """No sid anywhere: the session keeps an empty one, as before."""
+    _, request = _authenticate_with_sid(
+        monkeypatch,
+        rf,
+        settings,
+        id_token_claims={"sub": "123", "email": "test@example.com"},
+        token_response={"access_token": "test-access-token"},
+    )
+
+    assert request.session["oidc_sid"] is None
+
+
+@responses.activate
+def test_authentication_session_sid_does_not_leak_to_the_next_login(monkeypatch, rf, settings):
+    """The sid of a login is not kept by the backend for the next one."""
+    klass, request = _authenticate_with_sid(
+        monkeypatch,
+        rf,
+        settings,
+        id_token_claims={"sub": "123", "email": "test@example.com", "sid": "first-sid"},
+        token_response={"access_token": "test-access-token"},
+    )
+    assert request.session["oidc_sid"] == "first-sid"
+
+    monkeypatch.setattr(
+        OIDCAuthenticationBackend, "verify_token", lambda *args, **kwargs: {"sub": "123", "email": "test@example.com"}
+    )
+    second = rf.get("/some-url", {"state": "test-state", "code": "test-code"})
+    second.session = {}
+    klass.authenticate(second, code="test-code", nonce="test-nonce", code_verifier="test-code-verifier")
+
+    assert second.session["oidc_sid"] is None
+
+
 def test_authentication_get_userinfo_default_setting(settings):
     """Test OIDCAuthenticationBackend default behavior regarding userinfo is "auto"."""
     # explicitly remove setting definition
